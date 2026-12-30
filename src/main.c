@@ -305,13 +305,27 @@ static void peer_of(const char *hdr, char *out, size_t cap)     /* "Portero (60)
 
 /* everything goes to the server: the SIP socket's peer is fixed to it */
 /* 0: sent (or lost the way UDP may lose it: a full queue, an ICMP refusal from before), -1: refused (no socket, or the
- * kernel said no: EPERM from a firewall's DROP, say), which is said in the log, once in 5 s */
+ * kernel said no: EPERM from a firewall's DROP or a connection-tracking helper, say).  Said in the log, once in 5 s, with
+ * what tells one cause from another: which message (its method, or SIP/2.0 and its code), its size, whether it carries an
+ * SDP, the socket's port, the user it runs as */
 static int sip_send(const char *buf, size_t n)
 {
     static long long logged;
+    int e;
     if (sip_fd < 0) return -1;
     if (send(sip_fd, buf, n, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0 || errno == EAGAIN || errno == ECONNREFUSED) return 0;
-    if (now_ms() - logged > 5000) { logged = now_ms(); hm_log("send: %s", strerror(errno)); }
+    e = errno;
+    if (now_ms() - logged > 5000) {
+        char what[24]; struct sockaddr_in me; socklen_t ml = sizeof me; int port = 0, soerr = 0; socklen_t sl = sizeof soerr;
+        size_t k = !strncmp(buf, "SIP/2.0 ", 8) ? 8 + strcspn(buf + 8, " \r\n") : strcspn(buf, " \r\n");
+        if (k >= sizeof what) k = sizeof what - 1;
+        memcpy(what, buf, k); what[k] = 0;
+        if (!getsockname(sip_fd, (struct sockaddr *)&me, &ml)) port = ntohs(me.sin_port);
+        getsockopt(sip_fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+        logged = now_ms();
+        hm_log("send: %s (errno %d): \"%s\", %zu bytes, %s SDP, from UDP %d, uid %u/%u, socket error %d",
+               strerror(e), e, what, n, strstr(buf, "\r\n\r\nv=0") ? "with" : "no", port, (unsigned)getuid(), (unsigned)geteuid(), soerr);
+    }
     return -1;
 }
 
@@ -419,10 +433,10 @@ static void digest(const char *chal, int proxy, const char *method, const char *
 
 /* ---------------------------------------------------------------- building requests */
 
-static void tx_start(struct tx *t, long long now)
+static int tx_start(struct tx *t, long long now)       /* -1: the first send was refused */
 {
     t->on = 1; t->answered = 0; t->iv = T1; t->next = now + T1; t->until = now + TX_MS;
-    sip_send(t->buf, t->n);
+    return sip_send(t->buf, t->n);
 }
 
 /* A request into t->buf: method, request URI, From/To/Call-ID/CSeq as given, a fresh branch; extra: whole header lines */
@@ -730,7 +744,7 @@ static void on_bye(const struct msg *m, const struct sockaddr_in *from)
 
 /* ---- a call out */
 
-static void invite_send(long long now, const char *auth)
+static int invite_send(long long now, const char *auth)        /* -1: the INVITE could not be sent */
 {
     char extra[1600], ct[200], body[1200];
     contact(ct, sizeof ct);
@@ -738,7 +752,15 @@ static void invite_send(long long now, const char *auth)
     sdp(body, sizeof body, -1, 0);
     c.icseq_n = ++c.lcseq;
     build(&c.inv, "INVITE", c.ruri, c.lhdr, c.ito0, c.call_id, c.icseq_n, NULL, NULL, 0, extra, "application/sdp", body);
-    tx_start(&c.inv, now);
+    return tx_start(&c.inv, now);
+}
+
+/* A call going out whose INVITE the kernel refuses is no call: ended at once as failed (the far side never heard of it, and
+ * waiting out the ringback would leave the Echo ringing at nobody), and its INVITE is not sent again */
+static void invite_refused(void)
+{
+    end_call("the INVITE could not be sent to the phone system", "failed", 1);
+    z.inv.on = 0;
 }
 
 /* The ACK of a final non-2xx response: the INVITE's branch and request URI, the response's To (RFC 3261 17.1.1.3) */
@@ -789,7 +811,7 @@ static void on_invite_response(struct call *k, const struct msg *m, long long no
         if (live && (m->code == 401 || m->code == 407) && k->auth_tries < 1 && cfg.pass[0]) {
             char auth[900];
             digest(hget(m, m->code == 401 ? "WWW-Authenticate" : "Proxy-Authenticate"), m->code == 407, "INVITE", k->ruri, auth, sizeof auth);
-            if (auth[0]) { k->auth_tries++; invite_send(now, auth); memset(auth, 0, sizeof auth); return; }
+            if (auth[0]) { k->auth_tries++; int r = invite_send(now, auth); memset(auth, 0, sizeof auth); if (r) invite_refused(); return; }
         }
         if (live) { char why[100]; snprintf(why, sizeof why, "%d %s", m->code, m->reason); clean(why); end_call(why, result_of(m->code), 1); }
         return;
@@ -1160,7 +1182,7 @@ static void on_action(void *ctx, const char *name, int from, const struct hm_arg
     cpy(c.rhdr, sizeof c.rhdr, c.ito0);
     hm_log("calling %s", number);
     tell_state();
-    invite_send(c.since, NULL);
+    if (invite_send(c.since, NULL)) invite_refused();
 }
 
 static void on_stop(void *ctx)

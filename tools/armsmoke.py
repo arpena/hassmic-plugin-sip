@@ -13,13 +13,13 @@ the two UDP_OPENs answered with sockets of this script's (UDP_OPENED); the SIP s
 hassmic does it); then on the phone system's side: a REGISTER with the Echo's address and port in its Contact, a 401
 with a challenge, the REGISTER again with the right digest, a 200, and "registered" in the line entity; a PING
 answered; an incoming call whose answer cannot be sent is ended as failed, not made live (the SIP socket's sending is shut for it:
-a refusal of the kind a firewall's DROP gives); STOP: the plugin ends with status 0 (the unregister of a stop is test.py's)."""
+a refusal of the kind a firewall's DROP gives), and so is a call going out whose INVITE is refused; STOP: the plugin ends with status 0 (the unregister of a stop is test.py's)."""
 import array, hashlib, os, re, select, socket, struct, subprocess, sys, time
 
 qemu, program, pid = sys.argv[1], sys.argv[2], sys.argv[3]
 HELLO, WELCOME, CONFIG, READY, PING, PONG, STOP, OK, ERR = 1, 2, 4, 5, 6, 7, 8, 10, 11
 CONNECT, UDP_OPEN, UDP_OPENED, UDP_PEER, ENTITY_STATE, EVENT = 60, 61, 62, 63, 90, 91
-CALL_INCOMING, CALL_ANSWER, CALL_END, RESULT_FAILED = 100, 101, 106, 5
+CALL_INCOMING, CALL_ANSWER, CALL_OUT, CALL_END, RESULT_FAILED, ACTION = 100, 101, 103, 106, 5, 93
 CAP_NET_SERVER, CAP_NET_UDP = 5, 8
 # the manifest's requires (manifest.json): what hassmic speaks with it, WELCOME's scopes
 REQUIRES = [("core", 1), ("net.server", 1), ("net.udp", 1), ("call", 1), ("ha.entities", 1), ("ha.actions", 1)]
@@ -192,6 +192,27 @@ def main():
                 elif not serve(k, mid, b): say(False, f"an unexpected message, type {k}")
         say(end == RESULT_FAILED, f"the answer could not be sent: the call is ended as failed (CALL_END {end}), not made live")
         say(not select.select([srv], [], [], 2.5)[0], "  and nothing of it reaches the server")
+        # and a call going out (Home Assistant's "call", with its one-use token) whose INVITE is refused the same way: ended at once
+        # as failed, with Phone result "failed", where it used to sit in "calling" for two minutes with the ring tone playing
+        n0 = len(states)
+        broker.send(msg(ACTION, 0, s("call") + bytes([1]) + s("0" * 32) + struct.pack("<H", 1) + s("number") + s("60")))
+        out, end = None, None
+        stop = time.monotonic() + 8
+        while time.monotonic() < stop and end is None:
+            if select.select([broker], [], [], 0.5)[0]:
+                k, mid, b = get()
+                if k == CALL_OUT: out = True; broker.send(msg(OK, mid))
+                elif k == CALL_END: end = b[0] if b else None; broker.send(msg(OK, mid))
+                elif not serve(k, mid, b): say(False, f"an unexpected message, type {k}")
+        until = time.monotonic() + 1.0                                    # (its Phone result and Phone states follow CALL_END)
+        while time.monotonic() < until:
+            if select.select([broker], [], [], 0.2)[0]:
+                k, mid, b = get()
+                if not serve(k, mid, b): say(False, f"an unexpected message, type {k}")
+        say(out, "a call out: hassmic is asked for it (CALL_OUT)")
+        say(end == RESULT_FAILED, f"its INVITE could not be sent: the call is ended as failed at once (CALL_END {end})")
+        say(("result", "failed") in states[n0:] and ("phone", "idle") in states[n0:], f"  Phone result failed, Phone idle again ({states[n0:]})")
+        say(not select.select([srv], [], [], 3)[0], "  and no INVITE is sent again")
         broker.send(msg(PING, 77))
         while True:
             k, mid, b = get()
