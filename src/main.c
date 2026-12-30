@@ -32,6 +32,7 @@
 #define _GNU_SOURCE
 #include "hassmic_plugin.h"
 #include "codec.h"
+#include "g722.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -66,7 +67,8 @@ enum { IDLE, CALLING, RINGING, LIVE };
 static const char *const STATES[] = { "idle", "calling", "ringing", "connected" };
 enum { LINE_OFF, LINE_CONNECTING, LINE_UP, LINE_REFUSED, LINE_UNREACHABLE };
 static const char *const LINES[] = { "off", "connecting", "registered", "refused", "unreachable" };
-enum { CODEC_PCMA, CODEC_PCMU };
+enum { CODEC_PCMA, CODEC_PCMU, CODEC_G722 };
+static const char *const CODEC_NAMES[] = { "G.711 A-law", "G.711 mu-law", "G.722 wideband" };
 
 /* ---------------------------------------------------------------- state */
 
@@ -106,7 +108,8 @@ struct call {
     int codec, pt; uint32_t rtp_ip; int rtp_port, peered;
     uint16_t tx_seq; uint32_t tx_ts, ssrc; int first_tx;
     int rx_any; uint16_t rx_last; uint32_t rx_ext;
-    struct half down, up;
+    struct half down, up;               /* G.711: the 16 <-> 8 kHz filters */
+    struct g722 genc, gdec;             /* G.722: its two directions */
     int16_t acc[2 * HM_CALL_FRAME]; int accn; uint32_t out_seq;     /* the far side's audio in 20 ms frames for hassmic */
     long long since, live_at, rx_at;
     unsigned rx, tx;
@@ -319,8 +322,9 @@ static size_t sdp(char *out, size_t cap, int answer_pt, int codec)     /* answer
     static unsigned ver;
     struct out o = { out, 0, cap };
     put(&o, "v=0\r\no=hassmic 1 %u IN IP4 %s\r\ns=hassmic\r\nc=IN IP4 %s\r\nt=0 0\r\n", ++ver, local_ip, local_ip);
-    if (answer_pt < 0) put(&o, "m=audio %d RTP/AVP 8 0\r\n", rtp_port);
+    if (answer_pt < 0) put(&o, "m=audio %d RTP/AVP 9 8 0\r\n", rtp_port);
     else put(&o, "m=audio %d RTP/AVP %d\r\n", rtp_port, answer_pt);
+    if (answer_pt < 0 || codec == CODEC_G722) put(&o, "a=rtpmap:9 G722/8000\r\n");        /* (RFC 3551: 16 kHz audio, an 8000 Hz clock) */
     if (answer_pt < 0 || codec == CODEC_PCMA) put(&o, "a=rtpmap:8 PCMA/8000\r\n");
     if (answer_pt < 0 || codec == CODEC_PCMU) put(&o, "a=rtpmap:0 PCMU/8000\r\n");
     put(&o, "a=ptime:20\r\na=sendrecv\r\n");
@@ -355,8 +359,10 @@ static int sdp_pick(const char *body, int *codec, uint32_t *ip_out, int *port_ou
     for (int i = 0; i < npt; i++) {
         int pt = pts[i], k = -1;
         for (int j = 0; j < nmap; j++) if (map[j].pt == pt) k = j;
+        if (pt == 9 && (k < 0 || !strcasecmp(map[k].name, "G722"))) { *codec = CODEC_G722; return pt; }
         if (pt == 8 && (k < 0 || !strcasecmp(map[k].name, "PCMA"))) { *codec = CODEC_PCMA; return pt; }
         if (pt == 0 && (k < 0 || !strcasecmp(map[k].name, "PCMU"))) { *codec = CODEC_PCMU; return pt; }
+        if (k >= 0 && !strcasecmp(map[k].name, "G722")) { *codec = CODEC_G722; return pt; }      /* (a dynamic type, whatever clock it names) */
         if (k >= 0 && !strcasecmp(map[k].name, "PCMA") && map[k].rate == 8000) { *codec = CODEC_PCMA; return pt; }
         if (k >= 0 && !strcasecmp(map[k].name, "PCMU") && map[k].rate == 8000) { *codec = CODEC_PCMU; return pt; }
     }
@@ -512,12 +518,13 @@ static void go_live(long long now)
     c.ssrc = (uint32_t)r[6] << 24 | r[7] << 16 | r[8] << 8 | r[9];
     c.first_tx = 1; c.rx_any = 0; c.accn = 0; c.out_seq = 0;
     memset(&c.down, 0, sizeof c.down); memset(&c.up, 0, sizeof c.up);
+    g722_init(&c.genc); g722_init(&c.gdec);
     c.peered = hm_udp_peer(rtp_h, c.rtp_ip, c.rtp_port) == 0;
     if (!c.peered) hm_log("the far side's audio address is refused by hassmic: no sound this call");
     if (hm_call_live("", &why)) hm_log("hassmic refused the call as live (%d)", why);
     tell_state();
     if (c.outgoing) result("connected");
-    hm_log("connected with %s (%s)", c.peer, c.codec == CODEC_PCMA ? "G.711 A-law" : "G.711 mu-law");
+    hm_log("connected with %s (%s)", c.peer, CODEC_NAMES[c.codec]);
 }
 
 /* The call over here, whatever ended it: Home Assistant told, hassmic told where it does not know yet (TELL: the
@@ -819,11 +826,12 @@ static void on_call_audio(void *ctx, uint32_t seq, const int16_t *pcm, int n)
     uint8_t pkt[12 + HM_CALL_FRAME / 2]; int16_t h[HM_CALL_FRAME / 2];
     (void)ctx; (void)seq;
     if (c.state != LIVE || !c.peered || n != HM_CALL_FRAME) return;
-    half_down(&c.down, pcm, HM_CALL_FRAME, h);
+    if (c.codec == CODEC_G722) g722_encode(&c.genc, pcm, HM_CALL_FRAME, pkt + 12);       /* 16 kHz as it is: 160 bytes */
+    else half_down(&c.down, pcm, HM_CALL_FRAME, h);
     pkt[0] = 0x80; pkt[1] = (uint8_t)(c.pt | (c.first_tx ? 0x80 : 0));
     pkt[2] = (uint8_t)(c.tx_seq >> 8); pkt[3] = (uint8_t)c.tx_seq;
     for (int i = 0; i < 4; i++) { pkt[4 + i] = (uint8_t)(c.tx_ts >> (24 - 8 * i)); pkt[8 + i] = (uint8_t)(c.ssrc >> (24 - 8 * i)); }
-    for (int i = 0; i < HM_CALL_FRAME / 2; i++) pkt[12 + i] = c.codec == CODEC_PCMA ? g711_alaw(h[i]) : g711_ulaw(h[i]);
+    if (c.codec != CODEC_G722) for (int i = 0; i < HM_CALL_FRAME / 2; i++) pkt[12 + i] = c.codec == CODEC_PCMA ? g711_alaw(h[i]) : g711_ulaw(h[i]);
     c.tx_seq++; c.tx_ts += HM_CALL_FRAME / 2; c.first_tx = 0;
     if (send(rtp_fd, pkt, sizeof pkt, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)sizeof pkt) c.tx++;
 }
@@ -845,8 +853,11 @@ static void rtp_packet(const uint8_t *p, size_t n)
     size_t len = n - off;
     if (len > HM_CALL_FRAME / 2 * 4) return;            /* more than 80 ms in one packet: not what we asked for */
     int16_t h[HM_CALL_FRAME * 2], up[HM_CALL_FRAME * 4];
-    for (size_t i = 0; i < len; i++) h[i] = c.codec == CODEC_PCMA ? g711_alaw_dec(p[off + i]) : g711_ulaw_dec(p[off + i]);
-    half_up(&c.up, h, len, up);
+    if (c.codec == CODEC_G722) g722_decode(&c.gdec, p + off, len, up);                 /* a byte is two 16 kHz samples */
+    else {
+        for (size_t i = 0; i < len; i++) h[i] = c.codec == CODEC_PCMA ? g711_alaw_dec(p[off + i]) : g711_ulaw_dec(p[off + i]);
+        half_up(&c.up, h, len, up);
+    }
     if (len == HM_CALL_FRAME / 2) { hm_call_audio(ext, up); return; }       /* 20 ms: one frame, numbered by RTP */
     /* another packet length: gathered into 20 ms frames of our own numbering */
     for (size_t i = 0; i < 2 * len; i++) {

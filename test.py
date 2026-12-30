@@ -26,7 +26,7 @@ one.  Then a wrong password (line refused, no flood of tries), the right one aga
 
 Needs a hassmic tree (HASSMIC, default ../echo-dot-assist) with `make host` done and its .venv; run with that .venv's
 python (make test).  The ports are fixed: one run at a time."""
-import asyncio, base64, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile, time
+import asyncio, base64, hashlib, json, os, re, shutil, signal, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.environ.get("HASSMIC") or os.path.join(HERE, "..", "echo-dot-assist"))
@@ -82,6 +82,18 @@ ALAW_DEC = np.array([_alaw_dec(a) for a in range(256)], np.int16)
 ULAW_DEC = np.array([_ulaw_dec(u) for u in range(256)], np.int16)
 encode = {8: lambda x: ALAW[x.astype(np.int32) + 32768].tobytes(), 0: lambda x: ULAW[x.astype(np.int32) + 32768].tobytes()}
 decode = {8: lambda b: ALAW_DEC[np.frombuffer(b, np.uint8)], 0: lambda b: ULAW_DEC[np.frombuffer(b, np.uint8)]}
+
+
+def g722_run(mode, data):
+    """the phone system's G.722: build/g722tool, src/g722.c, which tests/unit.c holds to ffmpeg's byte for byte"""
+    return subprocess.run([f"{HERE}/build/g722tool", mode], input=data, capture_output=True, check=True).stdout
+def g722_frames(x16):
+    """16 kHz samples -> 160-byte frames (20 ms)"""
+    b = g722_run("enc", np.asarray(x16, np.int16).tobytes())
+    return [b[i:i + 160] for i in range(0, len(b) - 159, 160)]
+def g722_pcm(payloads):
+    """the payloads of RTP packets -> 16 kHz samples"""
+    return np.frombuffer(g722_run("dec", b"".join(payloads)), np.int16)
 
 
 def db(x):
@@ -164,10 +176,10 @@ class Pbx(asyncio.DatagramProtocol):
 
 class Media(asyncio.DatagramProtocol):
     """the phone system's RTP: what the Echo sends, kept as (payload type, payload, when)"""
-    def __init__(self): self.got, self.src = [], None
+    def __init__(self): self.got, self.raw, self.src = [], [], None
     def connection_made(self, t): self.t = t
     def datagram_received(self, data, addr):
-        if len(data) >= 12 and data[0] >> 6 == 2: self.got.append((data[1] & 0x7f, data[12:], time.monotonic())); self.src = addr
+        if len(data) >= 12 and data[0] >> 6 == 2: self.got.append((data[1] & 0x7f, data[12:], time.monotonic())); self.raw.append(data[:12]); self.src = addr
     async def stream(self, to, pt, frames):
         seq, ts, ssrc = int.from_bytes(os.urandom(2), "big"), int.from_bytes(os.urandom(4), "big"), os.urandom(4)
         t0 = time.monotonic()
@@ -178,7 +190,7 @@ class Media(asyncio.DatagramProtocol):
 
 
 def offer(codecs, port=MEDIA):
-    """an SDP offer as a phone system makes it: codecs in its order, ("PCMA", 8) / ("PCMU", 0) / ("G722", 9)"""
+    """an SDP offer as a phone system makes it: codecs in its order, ("G722", 9) / ("PCMA", 8) / ("PCMU", 0) / ("GSM", 3)"""
     rtp = "".join(f"a=rtpmap:{pt} {n}/8000\r\n" for n, pt in codecs)
     return (f"v=0\r\no=pbx 1 1 IN IP4 {PBX}\r\ns=pbx\r\nc=IN IP4 {PBX}\r\nt=0 0\r\nm=audio {port} RTP/AVP "
             + " ".join(str(pt) for _, pt in codecs) + f"\r\n{rtp}a=ptime:20\r\na=sendrecv\r\n")
@@ -368,8 +380,37 @@ async def scenario(top):
         check(await until(lambda: phone() == ("idle", ""), 3), f"Phone idle ({phone()})")
         check(await says("ended with Portero (60) after"), f"  its log says who hung up: {plog()[-1:]}")
 
+        # ---- 1b. G.722 first in the offer: answered as G.722 (payload type 9, an 8000 Hz clock for 16 kHz audio), 160 bytes a frame;
+        # wideband both ways: a 6 kHz tone, which 8 kHz sampling cannot carry, comes through
+        c = Call(pbx, codecs=(("G722", 9), ("PCMA", 8), ("PCMU", 0))); c.invite()
+        check(await c.response(180) is not None and await until(lambda: phone()[0] == "ringing", 3), "a call offering G.722 first rings")
+        proc.send_signal(signal.SIGUSR2)
+        ok = await c.response(200); sd = sdp_media(ok.body) if ok else None
+        check(sd is not None and sd[2] == [9] and "a=rtpmap:9 G722/8000" in ok.body, f"answered: G.722, the first of the offer it has ({sd})")
+        c.ack(); to = (sd[0], sd[1]) if sd else (PBX, 0)
+        media.got.clear()
+        await media.stream(to, 9, g722_frames(tone(1000, 2, 16000)))
+        played = voip_tail(voip, 1)
+        check(tone_db(played, 1000, 16000) > -24, f"the Echo plays the far side's 1 kHz through G.722 ({tone_db(played, 1000, 16000):.1f} dB)")
+        await media.stream(to, 9, g722_frames(tone(6000, 2, 16000)))
+        played = voip_tail(voip, 1)
+        check(tone_db(played, 6000, 16000) > -24, f"... and its 6 kHz, which G.711 cannot carry ({tone_db(played, 6000, 16000):.1f} dB; sent at -20)")
+        media.got.clear()
+        await media.stream(to, 9, g722_frames(np.zeros(320, np.int16)) * 150)        # the far side quiet: the room passes
+        got = list(media.got)
+        check(len(got) > 120 and all(pt == 9 and len(p) == 160 for pt, p, _ in got), f"the Echo sends G.722 RTP, 160 bytes (20 ms) a packet ({len(got)} packets in 3 s)")
+        sent = g722_pcm([p for _, p, _ in got[-100:]]) if got else np.zeros(0, np.int16)
+        check(tone_db(sent, 700, 16000) > db(sent) - 1 and -26 < tone_db(sent, 700, 16000) < -14,
+              f"  the call microphone's 700 Hz in it ({tone_db(sent, 700, 16000):.1f} dB of {db(sent):.1f} dBFS; -20 recorded)")
+        stamps = [struct.unpack(">I", raw[4:8])[0] for raw in media.raw[-50:]] if media.raw else []
+        check(stamps and all((b - a) & 0xffffffff == 160 for a, b in zip(stamps, stamps[1:])), "  its RTP clock runs 160 a frame (8000 Hz, as RFC 3551 has G.722)")
+        check("connected with Portero (60) (G.722 wideband)" in "\n".join(plog()), f"  its log names the codec: {[l for l in plog() if 'connected with' in l][-1:]}")
+        c.bye()
+        check(await c.response(200, "BYE") is not None, "the far side hangs up")
+        check(await until(lambda: phone() == ("idle", ""), 3), "Phone idle")
+
         # ---- 2. mu-law only: answered as mu-law, ended by "<wake word>, stop"
-        c = Call(pbx, codecs=(("G722", 9), ("PCMU", 0))); c.invite()
+        c = Call(pbx, codecs=(("GSM", 3), ("PCMU", 0))); c.invite()
         check(await c.response(180) is not None and await until(lambda: phone()[0] == "ringing", 3), "a mu-law call rings")
         proc.send_signal(signal.SIGUSR2)
         ok = await c.response(200); sd = sdp_media(ok.body) if ok else None
@@ -387,8 +428,8 @@ async def scenario(top):
         check(await until(lambda: phone()[0] == "idle", 3), "Phone idle")
 
         # ---- 3. no codec in common; do not disturb
-        c = Call(pbx, codecs=(("G722", 9),)); c.invite()
-        check(await c.response(488) is not None, "no G.711 in the offer: 488 Not Acceptable Here")
+        c = Call(pbx, codecs=(("GSM", 3),)); c.invite()
+        check(await c.response(488) is not None, "no codec we have in the offer: 488 Not Acceptable Here")
         c.ack()
         b.set(do_not_disturb="on")
         c = Call(pbx); c.invite()
@@ -426,7 +467,8 @@ async def scenario(top):
         check(inv is not None and inv.uri == f"sip:60@{PBX}", f"call 60: an INVITE to {inv.uri if inv else None}")
         if inv is None: return
         sd = sdp_media(inv.body)
-        check(sd is not None and sd[0] == ECHO and sd[2] == [8, 0], f"  offering A-law and mu-law at the Echo's address ({sd})")
+        check(sd is not None and sd[0] == ECHO and sd[2] == [9, 8, 0] and "a=rtpmap:9 G722/8000" in inv.body,
+              f"  offering G.722, A-law and mu-law, in that order, at the Echo's address ({sd})")
         check(await until(lambda: phone() == ("calling", "60"), 2), f"Phone calling 60 ({phone()})")
         pbx.respond(inv, 407, "Proxy Authentication Required", a, f'Proxy-Authenticate: Digest realm="{REALM}", nonce="{os.urandom(8).hex()}", algorithm=MD5\r\n', to_tag="t407")
         ack, _ = await pbx.expect(lambda m: m.req and m.method == "ACK")
@@ -455,6 +497,20 @@ async def scenario(top):
         check(await until(lambda: phone() == ("idle", ""), 3), "Phone idle")
         sts = [v for n, v in seq[mark:] if n == "phone"]
         check(sts == ["calling", "connected", "idle"], f"  states: {sts}")
+
+        # ---- 5b. a call out answered with G.722: the Echo sends G.722 to the answer's address
+        await act("call", number="63")
+        inv, a = await pbx.expect(lambda m: m.req and m.method == "INVITE")
+        if inv is None: check(False, "63: an INVITE"); return
+        pbx.respond(inv, 200, "OK", a, f"Contact: <sip:63@{PBX}:{SIP}>\r\n", offer((("G722", 9),)), to_tag="g722")
+        ack, _ = await pbx.expect(lambda m: m.req and m.method == "ACK")
+        check(ack is not None and await until(lambda: phone() == ("connected", "63"), 3), f"63 answers with G.722: connected ({phone()})")
+        media.got.clear(); await asyncio.sleep(1.5)
+        check(len(media.got) > 50 and all(pt == 9 and len(p) == 160 for pt, p, _ in media.got), f"  G.722 RTP to the answer's address ({len(media.got)} packets in 1.5 s)")
+        await act("hang_up")
+        bye, a = await pbx.expect(lambda m: m.req and m.method == "BYE")
+        if bye: pbx.respond(bye, 200, "OK", a)
+        check(await until(lambda: phone() == ("idle", ""), 3), "Phone idle")
 
         # ---- 6. busy; cancelled while it rings; not a number
         await act("call", number="61")

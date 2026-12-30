@@ -1,7 +1,7 @@
-{ "id": "sip", "name": "Phone (SIP)", "version": 1, "version_name": "0.1.0",
+{ "id": "sip", "name": "Phone (SIP)", "version": 2, "version_name": "0.2.0",
   "requires": {"core": 1, "net.server": 1, "net.udp": 1, "call": 1, "ha.entities": 1, "ha.actions": 1},
   "author": "arpena", "source": "https://github.com/arpena/hassmic-plugin-sip", "license": "MIT",
-  "description": "The Echo as an extension of your phone system (Asterisk, FreePBX, a Fritz!Box): a doorbell or a phone can ring it, and Home Assistant can have it call one. A call rings until answered at the Echo. G.711, unencrypted: for your own network.",
+  "description": "The Echo as an extension of your phone system (Asterisk, FreePBX, a Fritz!Box): a doorbell or phone can ring it, and Home Assistant can have it call one. It rings until answered at the Echo. G.722 or G.711, unencrypted: for your own LAN.",
   "models": ["*"], "memory_mb": 16, "threads": 2,
   "capabilities": {
     "net.server": [ { "setting": "server", "proto": "udp", "ports": "setting:port" } ],

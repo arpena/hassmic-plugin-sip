@@ -1,7 +1,9 @@
 /* codec.c on the PC (make unit): G.711 at ITU's code points (Sun's g711.c), every 16-bit value through each law and
  * back within its step; the round trip of speech-band tones at 16 kHz -> 8 kHz -> 16 kHz, and what the decimation
- * leaves of a tone above 4 kHz; MD5 by RFC 1321's vectors and RFC 2617 3.5's digest example */
+ * leaves of a tone above 4 kHz; MD5 by RFC 1321's vectors and RFC 2617 3.5's digest example; G.722 against what ffmpeg's
+ * G.722 codec makes of the vectors in tests/vectors/ (run from the repository's folder, as `make unit` does) */
 #include "codec.h"
+#include "g722.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +17,15 @@ static double tone_db(const int16_t *x, size_t n, double f, double rate)    /* t
     double re = 0, im = 0;
     for (size_t i = 0; i < n; i++) { re += x[i] * cos(2 * M_PI * f * i / rate); im += x[i] * sin(2 * M_PI * f * i / rate); }
     return 20 * log10(sqrt(re * re + im * im) * 2 / n / sqrt(2) / 32768 + 1e-12);
+}
+
+
+static size_t slurp(const char *path, void *buf, size_t cap)
+{
+    FILE *f = fopen(path, "rb"); size_t n;
+    if (!f) { printf("FAIL cannot read %s (run from the repository's folder)\n", path); failed = 1; return 0; }
+    n = fread(buf, 1, cap, f); fclose(f);
+    return n;
 }
 
 static const char *md5hex(const char *s, char out[33])
@@ -66,6 +77,37 @@ int main(void)
         double alias = tone_db(mid + 2000, 4000, 3000, 8000) - tone_db(in + 4000, 8000, 5000, 16000);  /* 5 kHz folds onto 3 */
         char w[96]; snprintf(w, sizeof w, "5 kHz is gone at 8 kHz (its alias at 3 kHz: %.1f dB)", alias);
         check(alias < -50, w);
+    }
+
+
+    /* G.722: its decoder gives ffmpeg's samples, bit for bit, on every kind of code (random ones clip) and on the encoded
+     * signal; its encoder gives ffmpeg's bytes; frames of 20 ms one after the other are the same as the whole at once */
+    {
+        static uint8_t codes[4000], want_codes[4000], enc[4000], enc2[4000];
+        static int16_t sig[8000], want[8000], got[8000], got2[8000];
+        struct g722 g;
+        size_t n;
+        n = slurp("tests/vectors/g722-random.g722", codes, sizeof codes);
+        slurp("tests/vectors/g722-random.dec.pcm", want, sizeof want);
+        g722_init(&g); g722_decode(&g, codes, n, got);
+        check(n == 4000 && !memcmp(got, want, sizeof want), "G.722 decoder: 4000 random codes, ffmpeg's 8000 samples exactly");
+        n = slurp("tests/vectors/g722-signal.pcm", sig, sizeof sig);
+        slurp("tests/vectors/g722-signal.g722", want_codes, sizeof want_codes);
+        slurp("tests/vectors/g722-signal.dec.pcm", want, sizeof want);
+        g722_init(&g); g722_encode(&g, sig, n / 2, enc);
+        check(n == 16000 && !memcmp(enc, want_codes, sizeof enc), "G.722 encoder: 0.5 s of tones and noise, ffmpeg's 4000 bytes exactly");
+        g722_init(&g); g722_decode(&g, enc, sizeof enc, got);
+        check(!memcmp(got, want, sizeof want), "G.722 decoder: what the encoder made, ffmpeg's samples exactly");
+        g722_init(&g);
+        for (size_t i = 0; i < 8000; i += 320) g722_encode(&g, sig + i, 320, enc2 + i / 2);
+        check(!memcmp(enc, enc2, sizeof enc), "G.722 encoder: in frames of 20 ms (160 bytes) the same as at once");
+        g722_init(&g);
+        for (size_t i = 0; i < 4000; i += 160) g722_decode(&g, enc + i, 160, got2 + 2 * i);
+        check(!memcmp(got, got2, sizeof got), "G.722 decoder: in frames of 20 ms the same as at once");
+        /* wideband: the 6 kHz tone (the fourth 0.1 s, past the filters' delay) keeps its level, where 8 kHz sampling loses it */
+        double in6 = tone_db(sig + 4800 + 400, 800, 6000, 16000), out6 = tone_db(got + 4800 + 400 + 22, 800, 6000, 16000);
+        char w[96]; snprintf(w, sizeof w, "G.722 carries 6 kHz: %.1f dBFS in, %.1f dBFS out", in6, out6);
+        check(fabs(in6 - out6) < 1.0, w);
     }
 
     char h[33], ha1[33], ha2[33], in2[200];

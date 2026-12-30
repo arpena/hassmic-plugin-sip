@@ -70,11 +70,16 @@ arm-smoke: build/$(ID)
 	python3 tools/armsmoke.py $(QEMU_ARM) build/$(ID) $(ID)
 
 # the codec's and the digest's pieces against known values, on the PC (the plugin's sources but main.c)
-build/unit: tests/unit.c src/codec.c src/codec.h
+build/unit: tests/unit.c src/codec.c src/codec.h src/g722.c src/g722.h
 	@mkdir -p build
-	cc -O2 -Wall -Wextra -Isrc tests/unit.c src/codec.c -lm -o $@
+	cc -O2 -Wall -Wextra -Isrc tests/unit.c src/codec.c src/g722.c -lm -o $@
 unit: build/unit
 	build/unit
+
+# the phone system's G.722 in test.py: the same codec, which `unit` holds to ffmpeg's
+build/g722tool: tests/g722tool.c src/g722.c src/g722.h
+	@mkdir -p build
+	cc -O2 -Wall -Wextra -Isrc tests/g722tool.c src/g722.c -o $@
 
 # hassmic's PC build is made in its own tree when it is missing (it needs libopus and libcurl there, and `uv sync`
 # for its .venv: its DEVELOPMENT.md).  Without what was given on this command line: make hands a sub-make every
@@ -90,7 +95,7 @@ hassmic-pc: MAKEOVERRIDES :=
 hassmic-pc:
 	$(if $(filter-out $(wildcard $(HASSMIC_PC)),$(HASSMIC_PC)),env $(addprefix -u ,$(CMDLINE_VARS)) $(MAKE) -C $(HASSMIC) build/hassmic-host build/plugrun-host,@:)
 
-test: unit host hassmic-pc
+test: unit host hassmic-pc build/g722tool
 	python3 tools/makefile_test.py
 	python3 tools/indexcheck_test.py
 	HASSMIC=$(abspath $(HASSMIC)) $(HASSMIC)/.venv/bin/python test.py

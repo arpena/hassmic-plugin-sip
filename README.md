@@ -5,11 +5,11 @@ desk phone or a softphone can call it, and Home Assistant can have it call one o
 on the Echo until someone answers it there: it is never answered by itself, and Home Assistant cannot answer it.
 
 It is a [hassmic](https://github.com/Gamer92000/echo-dot-assist) plugin: a small SIP user agent (RFC 3261 over UDP)
-with RTP and G.711, for one account on one server in your own network. The call itself is hassmic's: the ring, the
+with RTP and G.722 or G.711, for one account on one server in your own network. The call itself is hassmic's: the ring, the
 light, the action button, "<wake word>, stop", the call microphone with its echo handling, one call at a time
 beside Drop In.
 
-Not in it: TLS, SRTP, NAT traversal, DTMF, transfer, hold, video, codecs other than G.711 (A-law and mu-law). The
+Not in it: TLS, SRTP, NAT traversal, DTMF, transfer, hold, video, codecs other than G.722 and G.711 (A-law and mu-law). The
 audio is unencrypted on your network, as it is with most phones on a home PBX.
 
 ## Setting it up
@@ -39,7 +39,7 @@ hassmic's log names them). The server learns them from the registration.
 type = endpoint
 context = local
 disallow = all
-allow = alaw,ulaw
+allow = g722,alaw,ulaw
 auth = echo_kitchen
 aors = echo_kitchen
 direct_media = no
@@ -58,7 +58,8 @@ remove_existing = yes
 qualify_frequency = 60
 ```
 
-and an extension that dials it, for example `exten => 70,1,Dial(PJSIP/echo_kitchen,30)` in `[local]`. It can be one
+`g722` first gives calls the Echo's full 16 kHz (wideband); the PBX picks the first codec of its list that both ends have, and
+transcodes for a phone that has only G.711 (Asterisk's `codec_g722` module must be loaded). And an extension that dials it, for example `exten => 70,1,Dial(PJSIP/echo_kitchen,30)` in `[local]`. It can be one
 of a ring group too (a doorbell that rings several phones and the Echo).
 
 ## Home Assistant
@@ -83,7 +84,7 @@ hassmic's `toolchain/`) for the ARM build.
 
 ```sh
 make                 # build/sip-<version>.hmp, signed with secrets/author.key
-make unit            # G.711, the 16 <-> 8 kHz filters, MD5 (tests/unit.c)
+make unit            # G.722 against ffmpeg's, G.711, the 16 <-> 8 kHz filters, MD5 (tests/unit.c)
 make test            # the unit tests, then the plugin in hassmic's PC build against a stand-in phone system (test.py)
 make arm-smoke       # the ARM program under qemu-arm against a stand-in broker (tools/armsmoke.py)
 make release-test    # the release's packing with a throwaway key, and the workflows' checks
@@ -94,7 +95,7 @@ make index-check     # the plugin index's checks (INDEX: a checkout of hassmic-p
 `kernel.apparmor_restrict_unprivileged_userns`), switch that off for the run, as CI does.
 
 It covers: registration by digest; calls in with A-law and mu-law that ring until the action button answers, the
-far side's audio on the Echo's speaker and the call microphone's back, busy, the far side's BYE, "stop", no common
+far side's audio on the Echo's speaker and the call microphone's back (G.722 with a 6 kHz tone, A-law, mu-law), busy, the far side's BYE, "stop", no common
 codec, do not disturb, cancelled, declined from Home Assistant, not answered, hassmic's limit of unanswered rings;
 calls out through a 407, ringing, answered, hung up, busy, cancelled while ringing; a wrong password; the plugin
 switched off (unregistered).
@@ -135,6 +136,8 @@ hassmic's plugin template (0BSD).
 | `manifest.json` | the manifest: id, name, version, capabilities, settings |
 | `src/main.c` | the SIP user agent on the SDK's client: registration, calls, RTP |
 | `src/codec.c`, `src/codec.h` | G.711, the 2:1 rate change around it, MD5 |
+| `src/g722.c`, `src/g722.h` | G.722 at 64 kbit/s (16 kHz audio, 160 bytes for 20 ms), checked against ffmpeg's in `tests/unit.c` |
+| `tests/vectors/`, `tests/g722tool.c` | ffmpeg's G.722 on a few signals (see its README), and the codec as a tool for `test.py`'s phone system |
 | `tests/unit.c` | their unit tests |
 | `test.py` | the test in hassmic's PC build |
 | `tools/armsmoke.py` | the ARM program under qemu against a stand-in broker |
