@@ -301,13 +301,15 @@ static void peer_of(const char *hdr, char *out, size_t cap)     /* "Portero (60)
 }
 
 /* everything goes to the server: the SIP socket's peer is fixed to it */
-static void sip_send(const char *buf, size_t n)
+/* 0: sent (or lost the way UDP may lose it: a full queue, an ICMP refusal from before), -1: refused (no socket, or the
+ * kernel said no: EPERM from a firewall's DROP, say), which is said in the log, once in 5 s */
+static int sip_send(const char *buf, size_t n)
 {
     static long long logged;
-    if (sip_fd < 0) return;
-    if (send(sip_fd, buf, n, MSG_DONTWAIT | MSG_NOSIGNAL) < 0 && errno != EAGAIN && errno != ECONNREFUSED && now_ms() - logged > 5000) {
-        logged = now_ms(); hm_log("send: %s", strerror(errno));
-    }
+    if (sip_fd < 0) return -1;
+    if (send(sip_fd, buf, n, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0 || errno == EAGAIN || errno == ECONNREFUSED) return 0;
+    if (now_ms() - logged > 5000) { logged = now_ms(); hm_log("send: %s", strerror(errno)); }
+    return -1;
 }
 
 /* ---------------------------------------------------------------- SDP */
@@ -565,11 +567,12 @@ static size_t response(char *out, size_t cap, int code, const char *reason, cons
     return o.n;
 }
 
-static void respond_invite(int code, const char *reason, const char *body)     /* c's INVITE; a final one until its ACK */
+static int respond_invite(int code, const char *reason, const char *body)      /* c's INVITE; a final one until its ACK; -1: not sent */
 {
     c.resp_n = response(c.resp, sizeof c.resp, code, reason, &c, body);
-    sip_send(c.resp, c.resp_n);
+    int r = sip_send(c.resp, c.resp_n);
     if (code >= 200) { long long now = now_ms(); c.resp_iv = T1; c.resp_next = now + T1; c.resp_until = now + TX_MS; c.acked = 0; }
+    return r;
 }
 
 /* The Vias of a request as its responses repeat them: the top one with where it came from (RFC 3581) */
@@ -1075,7 +1078,11 @@ static void on_call_answer(void *ctx)
     (void)ctx;
     if (c.state != RINGING) return;
     sdp(body, sizeof body, c.pt, c.codec);
-    respond_invite(200, "OK", body);
+    if (respond_invite(200, "OK", body)) {      /* the answer did not leave: the far side rings on, so this is no call (hassmic told) */
+        end_call("the answer could not be sent to the phone system", "failed", 1);
+        z.resp_until = 0; z.resp_n = 0;         /* and no 200 again later, when the way is back: the far side would take it as a call */
+        return;
+    }
     c.ok_sent = 1;
     go_live(now_ms());
 }

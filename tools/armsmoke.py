@@ -12,12 +12,14 @@ The broker's side, written from sdk/PROTOCOL.md: HELLO -> WELCOME, CONFIG (a pho
 the two UDP_OPENs answered with sockets of this script's (UDP_OPENED); the SIP socket's UDP_PEER (connected here, as
 hassmic does it); then on the phone system's side: a REGISTER with the Echo's address and port in its Contact, a 401
 with a challenge, the REGISTER again with the right digest, a 200, and "registered" in the line entity; a PING
-answered; STOP: the binding removed (Expires: 0), and the plugin ends with status 0."""
+answered; an incoming call whose answer cannot be sent is ended as failed, not made live (the SIP socket's sending is shut for it:
+a refusal of the kind a firewall's DROP gives); STOP: the plugin ends with status 0 (the unregister of a stop is test.py's)."""
 import array, hashlib, os, re, select, socket, struct, subprocess, sys, time
 
 qemu, program, pid = sys.argv[1], sys.argv[2], sys.argv[3]
 HELLO, WELCOME, CONFIG, READY, PING, PONG, STOP, OK, ERR = 1, 2, 4, 5, 6, 7, 8, 10, 11
 CONNECT, UDP_OPEN, UDP_OPENED, UDP_PEER, ENTITY_STATE, EVENT = 60, 61, 62, 63, 90, 91
+CALL_INCOMING, CALL_ANSWER, CALL_END, RESULT_FAILED = 100, 101, 106, 5
 CAP_NET_SERVER, CAP_NET_UDP = 5, 8
 # the manifest's requires (manifest.json): what hassmic speaks with it, WELCOME's scopes
 REQUIRES = [("core", 1), ("net.server", 1), ("net.udp", 1), ("call", 1), ("ha.entities", 1), ("ha.actions", 1)]
@@ -158,15 +160,46 @@ def main():
                 k, mid, b = get()
                 if not serve(k, mid, b): say(False, f"an unexpected message, type {k}")
         say(("line", "registered") in states, f"registered: the line entity says so ({states})")
+        # an incoming call whose answer cannot leave (a firewall's DROP gives the plugin EPERM; here the socket's sending is shut,
+        # a refusal of the same kind): the plugin must not go on as if it were connected.  It ends the call (CALL_END, failed),
+        # and no 200 reaches the server, then or later
+        inv = (f"INVITE sip:{USER}@127.0.0.1:{sport} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{srv.getsockname()[1]};rport;branch=z9hG4bKarm1\r\n"
+               f"Max-Forwards: 70\r\nFrom: \"Portero\" <sip:60@127.0.0.1>;tag=arm\r\nTo: <sip:{USER}@127.0.0.1>\r\nCall-ID: armcall@x\r\nCSeq: 1 INVITE\r\n"
+               f"Contact: <sip:60@127.0.0.1:{srv.getsockname()[1]}>\r\nContent-Type: application/sdp\r\n")
+        sd = ("v=0\r\no=pbx 1 1 IN IP4 127.0.0.1\r\ns=pbx\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 8\r\n"
+              "a=rtpmap:8 PCMA/8000\r\na=sendrecv\r\n")
+        srv.sendto((inv + f"Content-Length: {len(sd)}\r\n\r\n{sd}").encode(), udp[0].getsockname())
+        got, rang, end = [], False, None
+        stop = time.monotonic() + 8
+        while time.monotonic() < stop and not rang:
+            r = select.select([broker, srv], [], [], 0.5)[0]
+            if broker in r:
+                k, mid, b = get()
+                if k == CALL_INCOMING: broker.send(msg(OK, mid)); rang = True
+                elif not serve(k, mid, b): say(False, f"an unexpected message, type {k}")
+        say(rang, "an INVITE: hassmic is asked to ring (CALL_INCOMING)")
+        time.sleep(0.5)
+        while select.select([srv], [], [], 0.3)[0]: got.append(srv.recvfrom(4096)[0].decode(errors="replace"))
+        say(any(g.startswith("SIP/2.0 180") for g in got), f"  180 Ringing to the server ({[g.splitlines()[0] for g in got]})")
+        udp[0].shutdown(socket.SHUT_WR)                                   # from here on the plugin's sends are refused
+        broker.send(msg(CALL_ANSWER, 0))
+        stop = time.monotonic() + 8
+        while time.monotonic() < stop and end is None:
+            if select.select([broker], [], [], 0.5)[0]:
+                k, mid, b = get()
+                if k == CALL_END: end = b[0] if b else None; broker.send(msg(OK, mid))
+                elif k == 105: broker.send(msg(OK, mid)); say(False, "CALL_LIVE although the answer could not be sent")
+                elif not serve(k, mid, b): say(False, f"an unexpected message, type {k}")
+        say(end == RESULT_FAILED, f"the answer could not be sent: the call is ended as failed (CALL_END {end}), not made live")
+        say(not select.select([srv], [], [], 2.5)[0], "  and nothing of it reaches the server")
         broker.send(msg(PING, 77))
         while True:
             k, mid, b = get()
             if serve(k, mid, b): continue
             say(k == PONG and mid == 77, f"PONG with the PING's id (type {k}, id {mid})"); break
         broker.send(msg(STOP, 0))
-        req, addr = sip(5)
-        say(req.startswith("REGISTER ") and header(req, "Expires") == "0", f"STOP: the binding removed (Expires: {header(req, 'Expires')})")
-        rc = proc.wait(5)
+        # (the SIP socket's sending is shut since the call above: its unregister cannot leave here, test.py checks that one)
+        rc = proc.wait(8)
         say(rc == 0, f"ends at STOP: {rc}")
     except Exception as e:
         say(False, f"{type(e).__name__}: {e}")
